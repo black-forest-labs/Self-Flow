@@ -241,6 +241,8 @@ def main():
     parser.add_argument("--guidance-low", type=float, default=0.0, help="Lower guidance bound")
     parser.add_argument("--guidance-high", type=float, default=0.7, help="Upper guidance bound")
     args = parser.parse_args()
+    if args.num_fid_samples < 1:
+        parser.error("--num-fid-samples must be positive")
     
     # Setup distributed
     rank, world_size, device = setup_distributed()
@@ -265,16 +267,17 @@ def main():
     if world_size > 1:
         dist.barrier()
     
-    # Load models
-    model = load_model(args.ckpt, device)
-    vae, scale_factor, shift_factor = load_vae(device)
-    
     # Calculate samples per GPU
     total_samples = args.num_fid_samples
     samples_per_gpu = math.ceil(total_samples / world_size)
+    active_ranks = math.ceil(total_samples / samples_per_gpu)
     start_idx = rank * samples_per_gpu
     end_idx = min(start_idx + samples_per_gpu, total_samples)
-    my_samples = end_idx - start_idx
+    my_samples = max(0, end_idx - start_idx)
+
+    if my_samples:
+        model = load_model(args.ckpt, device)
+        vae, scale_factor, shift_factor = load_vae(device)
     
     if rank == 0:
         print(f"Each GPU will generate ~{samples_per_gpu} samples")
@@ -321,17 +324,19 @@ def main():
                 global_idx = start_idx + batch_start + i
                 Image.fromarray(img).save(output_dir / "images" / f"{global_idx:06d}.png")
     
-    all_samples = np.concatenate(all_samples, axis=0)
-    
-    # Gather from all GPUs using file-based approach
+    if my_samples:
+        all_samples = np.concatenate(all_samples, axis=0)
+        if world_size > 1:
+            rank_npz = output_dir / f"samples_rank{rank}.npz"
+            np.savez(rank_npz, arr_0=all_samples)
+
+    # Idle ranks still join the barrier but have no file to gather.
     if world_size > 1:
-        rank_npz = output_dir / f"samples_rank{rank}.npz"
-        np.savez(rank_npz, arr_0=all_samples)
         dist.barrier()
         
         if rank == 0:
             gathered = []
-            for r in range(world_size):
+            for r in range(active_ranks):
                 r_path = output_dir / f"samples_rank{r}.npz"
                 r_data = np.load(r_path)['arr_0']
                 gathered.append(r_data)
